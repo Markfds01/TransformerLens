@@ -22,6 +22,7 @@ from transformer_lens.tools.analysis import direct_logit_attribution
 from transformer_lens.tools.analysis.direct_logit_attribution import (
     _require_every_writer_decomposed,
 )
+from transformer_lens.utilities import Slice
 
 TOKENS = torch.tensor([[1, 2, 3, 4]])
 
@@ -191,3 +192,73 @@ def test_supplied_cache_is_accepted_after_the_model_enters_training_mode(monkeyp
     result = direct_logit_attribution(model, answer_tokens=5, incorrect_tokens=6, cache=cache)
     assert torch.equal(result.attribution, expected.attribution)
     assert result.labels == expected.labels
+
+
+def _bridge_with_mask(mask):
+    bridge = _mock_bridge()
+    bridge._to_tokens_and_mask.return_value = (torch.zeros_like(mask), mask)
+    return bridge
+
+
+def test_right_padded_rows_resolve_pos_from_the_attention_mask():
+    from transformer_lens.tools.analysis.direct_logit_attribution import (
+        _right_padded_row_positions,
+    )
+
+    mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]])
+    bridge = _bridge_with_mask(mask)
+    for pos, expected in ((-1, [4, 2]), (-2, [3, 1]), (1, [1, 1]), (Slice(-1), [4, 2])):
+        assert _right_padded_row_positions(bridge, ["a", "b"], pos).tolist() == expected
+    # No position to resolve: nothing is tokenized.
+    untouched = _bridge_with_mask(mask)
+    for pos in (None, Slice(None)):
+        assert _right_padded_row_positions(untouched, ["a", "b"], pos) is None
+    untouched._to_tokens_and_mask.assert_not_called()
+
+
+def test_left_padded_and_unpadded_batches_keep_the_shared_column():
+    from transformer_lens.tools.analysis.direct_logit_attribution import (
+        _right_padded_row_positions,
+    )
+
+    for mask in (torch.tensor([[1, 1, 1], [0, 1, 1]]), torch.ones(2, 3, dtype=torch.long)):
+        assert _right_padded_row_positions(_bridge_with_mask(mask), ["a", "b"], -1) is None
+
+
+def test_right_padded_batch_rejects_non_int_pos():
+    from transformer_lens.tools.analysis.direct_logit_attribution import (
+        _right_padded_row_positions,
+    )
+
+    bridge = _bridge_with_mask(torch.tensor([[1, 1, 1], [1, 0, 0]]))
+    with pytest.raises(ValueError, match="right-padded"):
+        _right_padded_row_positions(bridge, ["a", "b"], (-2, 5))
+    with pytest.raises(ValueError, match="outside the real tokens"):
+        _right_padded_row_positions(bridge, ["a", "b"], 2)
+
+
+def _positions_with_appended_eos(tokens, mask, eos):
+    from transformer_lens.tools.analysis.direct_logit_attribution import (
+        _right_padded_row_positions,
+    )
+
+    bridge = _mock_bridge()
+    bridge._to_tokens_and_mask.return_value = (tokens, mask)
+    bridge.cfg = MagicMock(tokenizer_appends_eos=True)
+    bridge.tokenizer = MagicMock(eos_token_id=eos)
+    return _right_padded_row_positions(bridge, ["a", "b"], -1).tolist()
+
+
+def test_appended_eos_is_not_counted_as_a_rows_last_real_token():
+    """A lone prompt has its appended EOS stripped; a padded row keeps it, pad id or not."""
+    eos, pad = 9, 0
+    mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]])
+    # pad differs from EOS: nothing was stripped, so both rows still end in EOS
+    tokens = torch.tensor([[5, 6, 7, 8, eos], [5, 6, eos, pad, pad]])
+    assert _positions_with_appended_eos(tokens, mask, eos) == [3, 1]
+    # shared pad/EOS id: the longest row's EOS was stripped with the all-EOS columns
+    tokens = torch.tensor([[5, 6, 7, 8, 4], [5, 6, eos, eos, eos]])
+    assert _positions_with_appended_eos(tokens, mask, eos) == [4, 1]
+    # one token apart with a shared id: the shorter row's EOS fills the last column
+    tokens = torch.tensor([[5, 6, 7, 8], [5, 6, 7, eos]])
+    assert _positions_with_appended_eos(tokens, torch.ones_like(tokens), eos) == [3, 2]

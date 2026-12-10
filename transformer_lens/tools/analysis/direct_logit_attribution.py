@@ -39,7 +39,7 @@ Example::
 """
 
 from dataclasses import dataclass
-from typing import Any, List, Optional, Union
+from typing import Any, List, Optional, Tuple, Union
 
 import torch
 from jaxtyping import Float
@@ -55,6 +55,7 @@ from transformer_lens.tools.analysis.logit_lens import (
     _require_readout_identity,
 )
 from transformer_lens.utilities import Slice, SliceInput
+from transformer_lens.utilities.slice import to_python_int
 
 # Token-like inputs accepted for the correct/incorrect answers, mirroring
 # ActivationCache.logit_attrs.
@@ -223,6 +224,99 @@ def _validate_bridge_compatibility(model) -> bool:
     return True
 
 
+def _right_padded_row_positions(
+    model: Any, input: Any, pos: Union[Slice, SliceInput]
+) -> Optional[torch.Tensor]:
+    """Per-row column to read for a right-padded string batch, else ``None``.
+
+    The tokenizer pads shorter prompts on the right, so one shared ``pos`` would read
+    them at a pad. Resolved from the tokenizer's attention mask (never the pad id: GPT-2's
+    BOS and pad share one), so a negative ``pos`` counts from each row's last real token.
+    Left-padded and unpadded batches return ``None`` and keep the shared column.
+    """
+    if isinstance(pos, Slice) and pos.mode in ("int", "identity"):
+        pos = to_python_int(pos.slice) if pos.mode == "int" else None
+    if pos is None:
+        return None
+    if not (isinstance(input, list) and len(input) > 1 and hasattr(model, "_to_tokens_and_mask")):
+        return None
+    tokens, mask = model._to_tokens_and_mask(input)
+    if not bool(mask[:, 0].all()):
+        return None  # left-padded: every row ends at the last column
+    lengths = mask.sum(dim=-1)
+    # A tokenizer that appends EOS has it stripped from a prompt run alone, but a padded
+    # row keeps its own, so that EOS is not counted as the row's last real token. With a
+    # shared pad/EOS id the mask alone does not show a row that is one token shorter.
+    eos_id = getattr(getattr(model, "tokenizer", None), "eos_token_id", None)
+    appends_eos = getattr(getattr(model, "cfg", None), "tokenizer_appends_eos", False) is True
+    if appends_eos and isinstance(eos_id, int):
+        last = tokens.gather(1, (lengths - 1).clamp(min=0).unsqueeze(-1)).squeeze(-1)
+        lengths = lengths - ((last == eos_id) & (lengths > 1)).to(lengths.dtype)
+    if bool((lengths == mask.shape[-1]).all()):
+        return None
+    pos_int = None if isinstance(pos, Slice) else to_python_int(pos)
+    if pos_int is None:
+        raise ValueError(
+            "A batch of strings of different lengths is right-padded, so `pos` must be an int "
+            "or None to be resolved per row; pass a token tensor, or run the prompts one at a "
+            "time, to attribute a slice or list of positions."
+        )
+    if pos_int >= 0:
+        rows = torch.full_like(lengths, pos_int)
+    else:
+        rows = lengths + pos_int
+    if bool(((rows < 0) | (rows >= lengths)).any()):
+        raise ValueError(
+            f"pos={pos_int} is outside the real tokens of a row of this batch "
+            f"(row lengths {lengths.tolist()})."
+        )
+    return rows
+
+
+def _rows_of(tokens: Any, rows: torch.Tensor, batch: int) -> Any:
+    """Per-row answer tokens for ``rows``; a string, int or scalar applies to every row.
+
+    One token per row is accepted as ``[batch]``, ``[batch, 1]`` or ``[1, batch]``.
+    """
+    if isinstance(tokens, torch.Tensor) and batch > 1 and tokens.numel() == batch:
+        return tokens.reshape(-1)[rows.to(tokens.device)]
+    return tokens
+
+
+def _attribution_at_row_positions(
+    cache: ActivationCache,
+    unit: str,
+    row_positions: torch.Tensor,
+    answer_tokens: Any,
+    incorrect_tokens: Any,
+) -> Tuple[torch.Tensor, List[str]]:
+    """Attribution with each row read at its own column.
+
+    Every distinct column goes through the ordinary int ``pos`` path, so each
+    architecture's own cache reads keep working, and ``batch_slice`` keeps the scaling and
+    projection to the rows that belong to that column.
+    """
+    batch = row_positions.shape[0]
+    attribution: Optional[torch.Tensor] = None
+    labels: List[str] = []
+    for column in row_positions.unique().tolist():
+        rows = (row_positions == column).nonzero().squeeze(-1)
+        residual_stack, labels = _residual_stack_and_labels(cache, unit, column)
+        at_column = cache.logit_attrs(
+            residual_stack,
+            tokens=_rows_of(answer_tokens, rows, batch),
+            incorrect_tokens=_rows_of(incorrect_tokens, rows, batch),
+            pos_slice=column,
+            batch_slice=rows.tolist(),
+            has_batch_dim=cache.has_batch_dim,
+        )
+        if attribution is None:
+            attribution = at_column.new_empty(at_column.shape[0], batch)
+        attribution[:, rows.to(attribution.device)] = at_column
+    assert attribution is not None
+    return attribution, labels
+
+
 def direct_logit_attribution(
     model,
     input: Union[str, List[str], torch.Tensor, None] = None,
@@ -265,7 +359,12 @@ def direct_logit_attribution(
             already called and an identity final normalization.
         input:
             Prompt to run — a string, list of strings, or token tensor. Optional
-            only when a precomputed ``cache`` is supplied.
+            only when a precomputed ``cache`` is supplied. If the tokenizer
+            right-pads a list of strings of different lengths, ``pos`` is
+            resolved per row from the tokenizer's attention mask, so each row
+            matches that prompt run alone (a negative ``pos`` counts from the row's
+            last real token, not counting an EOS the tokenizer appended). Token
+            tensors are read as given.
         answer_tokens:
             The correct token(s) to attribute, as a string, id, or tensor. A
             string is converted with ``model.to_single_token``.
@@ -285,10 +384,15 @@ def direct_logit_attribution(
         pos:
             Sequence position(s) to attribute. Defaults to ``-1`` (the final
             token, the usual choice for next-token DLA). Pass ``None`` to keep
-            every position (the result then has a trailing position axis).
+            every position (the result then has a trailing position axis). For a
+            right-padded batch of strings only an int or ``None`` is accepted: an
+            int is resolved per row, so a negative one counts from each row's last
+            real token, and ``None`` returns every column, pads included.
         cache:
             Optional precomputed ``ActivationCache`` to reuse instead of running
-            the model again.
+            the model again. ``pos`` is applied to its columns as given: the cache
+            carries no padding information, so rows padded differently are read at
+            the same column.
 
     Returns:
         A :class:`DirectLogitAttribution` with ``attribution`` (shape
@@ -303,7 +407,9 @@ def direct_logit_attribution(
             any module is in training mode (a supplied ``cache`` is not checked);
             also if ``unit="layer"`` and a sequential block has no ``hook_resid_mid``,
             or ``unit="component"`` and ``decompose_resid`` would omit a block's
-            sequence-mixer output (both checked before any forward).
+            sequence-mixer output (both checked before any forward); also if a
+            right-padded batch of strings is given a ``pos`` that is not an int or
+            ``None``, or an int outside a row's real tokens.
     """
     if unit not in _VALID_UNITS:
         raise ValueError(f"unit must be one of {_VALID_UNITS}, got {unit!r}")
@@ -323,10 +429,14 @@ def direct_logit_attribution(
     elif unit == "component":
         _require_every_writer_decomposed(model)
 
+    row_positions: Optional[torch.Tensor] = None
     if cache is None:
         if input is None:
             raise ValueError("provide either `input` to run the model, or a precomputed `cache`")
         require_eval_mode(model, operation="direct_logit_attribution()")
+        # Resolved before the forward so an unusable `pos` fails without running the model.
+        # A supplied cache has no mask to read, so its `pos` stays a shared column.
+        row_positions = _right_padded_row_positions(model, input, pos)
         logits, cache = model.run_with_cache(input)
         if is_bridge:
             positions = pos if isinstance(pos, Slice) else Slice(pos)
@@ -334,16 +444,21 @@ def direct_logit_attribution(
                 model, cache, logits, _final_norm(model), positions, operation="DLA"
             )
 
-    residual_stack, labels = _residual_stack_and_labels(cache, unit, pos)
+    if row_positions is not None:
+        attribution, labels = _attribution_at_row_positions(
+            cache, unit, row_positions, answer_tokens, incorrect_tokens
+        )
+    else:
+        residual_stack, labels = _residual_stack_and_labels(cache, unit, pos)
 
-    # logit_attrs applies the final LayerNorm scaling (with the same pos slice)
-    # and dots each component against the (correct - incorrect) unembed direction.
-    attribution = cache.logit_attrs(
-        residual_stack,
-        tokens=answer_tokens,
-        incorrect_tokens=incorrect_tokens,
-        pos_slice=pos,
-        has_batch_dim=cache.has_batch_dim,
-    )
+        # logit_attrs applies the final LayerNorm scaling (with the same pos slice)
+        # and dots each component against the (correct - incorrect) unembed direction.
+        attribution = cache.logit_attrs(
+            residual_stack,
+            tokens=answer_tokens,
+            incorrect_tokens=incorrect_tokens,
+            pos_slice=pos,
+            has_batch_dim=cache.has_batch_dim,
+        )
 
     return DirectLogitAttribution(attribution=attribution, labels=labels, unit=unit)
