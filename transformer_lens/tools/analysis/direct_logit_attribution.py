@@ -266,16 +266,16 @@ def _cache_at_row_positions(cache: ActivationCache, rows: torch.Tensor) -> Activ
     """A cache holding one position per row, so the stacks are built for that column only.
 
     Every ``[batch, pos, ...]`` entry is gathered at ``rows`` and given a length-1 position
-    axis; entries of any other layout (attention patterns and scores, broadcast or
-    non-positional entries) are dropped, as neither the decomposition nor the final-norm
-    scale reads them.
+    axis; entries of any other layout (attention patterns and scores, broadcast entries,
+    OPT's flattened ``[batch * pos, d]`` ones) are dropped, as neither the decomposition
+    nor the final-norm scale reads them.
     """
     batch = rows.shape[0]
     seq = max(
         (
             t.shape[1]
             for k, t in cache.cache_dict.items()
-            if t.dim() >= 2 and not k.endswith(_NON_POSITIONAL_SUFFIXES)
+            if t.dim() >= 2 and t.shape[0] == batch and not k.endswith(_NON_POSITIONAL_SUFFIXES)
         ),
         default=0,
     )

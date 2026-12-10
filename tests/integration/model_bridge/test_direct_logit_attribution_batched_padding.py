@@ -95,3 +95,21 @@ def test_pos_beyond_a_rows_real_tokens_is_rejected(gpt2_bridge_compat):
     model = gpt2_bridge_compat
     with pytest.raises(ValueError, match="outside the real tokens"):
         direct_logit_attribution(model, PROMPTS, answer_tokens=_answer_ids(model), pos=9)
+
+
+@pytest.mark.parametrize("unit", ["component", "head", "layer"])
+def test_opt_flattened_cache_entries_do_not_break_row_gather(unit):
+    """OPT caches ``[batch * pos, d]`` entries beside the positional ones."""
+    from transformer_lens.model_bridge.bridge import TransformerBridge
+    from transformer_lens.tools.analysis import direct_logit_attribution
+
+    model = TransformerBridge.boot_transformers("facebook/opt-125m", device="cpu")
+    model.enable_compatibility_mode()
+    model.eval()
+    prompts = PROMPTS[:3]
+    answers = ANSWERS[:3]
+    ids = torch.tensor([model.to_single_token(a) for a in answers])
+    batched = direct_logit_attribution(model, prompts, answer_tokens=ids, unit=unit)
+    for row, (prompt, answer) in enumerate(zip(prompts, answers)):
+        alone = direct_logit_attribution(model, prompt, answer_tokens=answer, unit=unit)
+        _assert_row_matches_alone(batched, row, alone)
