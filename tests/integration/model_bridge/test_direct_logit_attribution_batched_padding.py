@@ -18,6 +18,18 @@ PROMPTS = [
 ANSWERS = [" Paris", " Rome", " world", " Russia"]
 
 
+ATOL = RTOL = 1e-4
+
+
+def _assert_row_matches_alone(batched, row, alone):
+    """Every component/head of one batched row equals the prompt run alone."""
+    assert batched.labels == alone.labels
+    expected = alone.attribution.reshape(-1)
+    actual = batched.attribution[:, row]
+    assert actual.shape == expected.shape
+    torch.testing.assert_close(actual, expected, atol=ATOL, rtol=RTOL)
+
+
 def _answer_ids(model):
     return torch.tensor([model.to_single_token(a) for a in ANSWERS])
 
@@ -37,22 +49,20 @@ def test_batched_rows_match_single_prompt_runs(gpt2_bridge_compat, unit, n_promp
     prompts, answers = PROMPTS[:n_prompts], ANSWERS[:n_prompts]
     batched = direct_logit_attribution(
         model, prompts, answer_tokens=_answer_ids(model)[:n_prompts], unit=unit
-    ).attribution.sum(0)
+    )
     for row, (prompt, answer) in enumerate(zip(prompts, answers)):
         alone = direct_logit_attribution(model, prompt, answer_tokens=answer, unit=unit)
-        assert batched[row].item() == pytest.approx(alone.attribution.sum().item(), abs=1e-2)
+        _assert_row_matches_alone(batched, row, alone)
 
 
 def test_negative_pos_counts_from_each_rows_last_real_token(gpt2_bridge_compat):
     from transformer_lens.tools.analysis import direct_logit_attribution
 
     model = gpt2_bridge_compat
-    batched = direct_logit_attribution(
-        model, PROMPTS, answer_tokens=_answer_ids(model), pos=-2
-    ).attribution.sum(0)
+    batched = direct_logit_attribution(model, PROMPTS, answer_tokens=_answer_ids(model), pos=-2)
     for row, (prompt, answer) in enumerate(zip(PROMPTS, ANSWERS)):
         alone = direct_logit_attribution(model, prompt, answer_tokens=answer, pos=-2)
-        assert batched[row].item() == pytest.approx(alone.attribution.sum().item(), abs=1e-2)
+        _assert_row_matches_alone(batched, row, alone)
 
 
 def test_left_padding_is_unchanged(gpt2_bridge_compat):
@@ -63,14 +73,12 @@ def test_left_padding_is_unchanged(gpt2_bridge_compat):
     original = tokenizer.padding_side
     tokenizer.padding_side = "left"
     try:
-        batched = direct_logit_attribution(
-            model, PROMPTS, answer_tokens=_answer_ids(model)
-        ).attribution.sum(0)
+        batched = direct_logit_attribution(model, PROMPTS, answer_tokens=_answer_ids(model))
     finally:
         tokenizer.padding_side = original
     for row, (prompt, answer) in enumerate(zip(PROMPTS, ANSWERS)):
         alone = direct_logit_attribution(model, prompt, answer_tokens=answer)
-        assert batched[row].item() == pytest.approx(alone.attribution.sum().item(), abs=1e-2)
+        _assert_row_matches_alone(batched, row, alone)
 
 
 def test_slice_pos_on_right_padded_batch_is_rejected(gpt2_bridge_compat):

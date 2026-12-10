@@ -39,7 +39,7 @@ Example::
 """
 
 from dataclasses import dataclass
-from typing import Any, List, Optional, Union
+from typing import Any, Dict, List, Optional, Union
 
 import torch
 from jaxtyping import Float
@@ -259,6 +259,39 @@ def _right_padded_row_positions(model: Any, input: Any, pos: SliceInput) -> Opti
     return rows
 
 
+_NON_POSITIONAL_SUFFIXES = ("hook_pattern", "hook_attn_scores")
+
+
+def _cache_at_row_positions(cache: ActivationCache, rows: torch.Tensor) -> ActivationCache:
+    """A cache holding one position per row, so the stacks are built for that column only.
+
+    Every ``[batch, pos, ...]`` entry is gathered at ``rows`` and given a length-1 position
+    axis; entries of any other layout (attention patterns and scores, broadcast or
+    non-positional entries) are dropped, as neither the decomposition nor the final-norm
+    scale reads them.
+    """
+    batch = rows.shape[0]
+    seq = max(
+        (
+            t.shape[1]
+            for k, t in cache.cache_dict.items()
+            if t.dim() >= 2 and not k.endswith(_NON_POSITIONAL_SUFFIXES)
+        ),
+        default=0,
+    )
+    batch_index = torch.arange(batch)
+    sliced: Dict[str, torch.Tensor] = {}
+    for key, tensor in cache.cache_dict.items():
+        if tensor.dim() < 2 or tensor.shape[0] != batch or tensor.shape[1] != seq:
+            continue
+        if key.endswith(_NON_POSITIONAL_SUFFIXES):
+            continue
+        sliced[key] = tensor[batch_index.to(tensor.device), rows.to(tensor.device)].unsqueeze(1)
+    out = ActivationCache(sliced, cache.model, has_batch_dim=cache.has_batch_dim)
+    out.input_ids = None
+    return out
+
+
 def direct_logit_attribution(
     model,
     input: Union[str, List[str], torch.Tensor, None] = None,
@@ -384,7 +417,13 @@ def direct_logit_attribution(
     row_positions = (
         _right_padded_row_positions(model, input, pos) if supplied_cache is None else None
     )
-    read_pos = None if row_positions is not None else pos
+    if row_positions is not None:
+        # One position per row is gathered before any stack is built, so a head-level
+        # breakdown never materialises the full sequence.
+        cache = _cache_at_row_positions(cache, row_positions)
+        read_pos: SliceInput = -1
+    else:
+        read_pos = pos
     residual_stack, labels = _residual_stack_and_labels(cache, unit, read_pos)
 
     # logit_attrs applies the final LayerNorm scaling (with the same pos slice)
@@ -396,9 +435,5 @@ def direct_logit_attribution(
         pos_slice=read_pos,
         has_batch_dim=cache.has_batch_dim,
     )
-    if row_positions is not None:
-        # [component, batch, pos] -> [component, batch], one real position per row.
-        batch_index = torch.arange(attribution.shape[1], device=attribution.device)
-        attribution = attribution[:, batch_index, row_positions.to(attribution.device)]
 
     return DirectLogitAttribution(attribution=attribution, labels=labels, unit=unit)
