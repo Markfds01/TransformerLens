@@ -191,3 +191,43 @@ def test_supplied_cache_is_accepted_after_the_model_enters_training_mode(monkeyp
     result = direct_logit_attribution(model, answer_tokens=5, incorrect_tokens=6, cache=cache)
     assert torch.equal(result.attribution, expected.attribution)
     assert result.labels == expected.labels
+
+
+def _bridge_with_mask(mask):
+    bridge = _mock_bridge()
+    bridge._to_tokens_and_mask.return_value = (torch.zeros_like(mask), mask)
+    return bridge
+
+
+def test_right_padded_rows_resolve_pos_from_the_attention_mask():
+    from transformer_lens.tools.analysis.direct_logit_attribution import (
+        _right_padded_row_positions,
+    )
+
+    mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]])
+    bridge = _bridge_with_mask(mask)
+    assert _right_padded_row_positions(bridge, ["a", "b"], -1).tolist() == [4, 2]
+    assert _right_padded_row_positions(bridge, ["a", "b"], -2).tolist() == [3, 1]
+    assert _right_padded_row_positions(bridge, ["a", "b"], 1).tolist() == [1, 1]
+    assert _right_padded_row_positions(bridge, ["a", "b"], None) is None
+
+
+def test_left_padded_and_unpadded_batches_keep_the_shared_column():
+    from transformer_lens.tools.analysis.direct_logit_attribution import (
+        _right_padded_row_positions,
+    )
+
+    for mask in (torch.tensor([[1, 1, 1], [0, 1, 1]]), torch.ones(2, 3, dtype=torch.long)):
+        assert _right_padded_row_positions(_bridge_with_mask(mask), ["a", "b"], -1) is None
+
+
+def test_right_padded_batch_rejects_non_int_pos():
+    from transformer_lens.tools.analysis.direct_logit_attribution import (
+        _right_padded_row_positions,
+    )
+
+    bridge = _bridge_with_mask(torch.tensor([[1, 1, 1], [1, 0, 0]]))
+    with pytest.raises(ValueError, match="right-padded"):
+        _right_padded_row_positions(bridge, ["a", "b"], (-2, 5))
+    with pytest.raises(ValueError, match="outside the real tokens"):
+        _right_padded_row_positions(bridge, ["a", "b"], 2)

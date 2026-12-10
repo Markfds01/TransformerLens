@@ -55,6 +55,7 @@ from transformer_lens.tools.analysis.logit_lens import (
     _require_readout_identity,
 )
 from transformer_lens.utilities import Slice, SliceInput
+from transformer_lens.utilities.slice import to_python_int
 
 # Token-like inputs accepted for the correct/incorrect answers, mirroring
 # ActivationCache.logit_attrs.
@@ -223,6 +224,41 @@ def _validate_bridge_compatibility(model) -> bool:
     return True
 
 
+def _right_padded_row_positions(model: Any, input: Any, pos: SliceInput) -> Optional[torch.Tensor]:
+    """Per-row column to read for a right-padded string batch, else ``None``.
+
+    The tokenizer pads shorter prompts on the right, so one shared ``pos`` would read
+    them at a pad. Resolved from the tokenizer's attention mask (never the pad id: GPT-2's
+    BOS and pad share one), so a negative ``pos`` counts from each row's last real token.
+    Left-padded and unpadded batches return ``None`` and keep the shared column.
+    """
+    if not (isinstance(input, list) and len(input) > 1 and hasattr(model, "_to_tokens_and_mask")):
+        return None
+    _, mask = model._to_tokens_and_mask(input)
+    if bool(mask[:, -1].all()):
+        return None
+    if pos is None:
+        return None
+    pos_int = None if isinstance(pos, Slice) else to_python_int(pos)
+    if pos_int is None:
+        raise ValueError(
+            "A batch of strings of different lengths is right-padded, so `pos` must be an int "
+            "or None to be resolved per row; pass a token tensor, or run the prompts one at a "
+            "time, to attribute a slice or list of positions."
+        )
+    lengths = mask.sum(dim=-1)
+    if pos_int >= 0:
+        rows = torch.full_like(lengths, pos_int)
+    else:
+        rows = lengths + pos_int
+    if bool(((rows < 0) | (rows >= lengths)).any()):
+        raise ValueError(
+            f"pos={pos_int} is outside the real tokens of a row of this batch "
+            f"(row lengths {lengths.tolist()})."
+        )
+    return rows
+
+
 def direct_logit_attribution(
     model,
     input: Union[str, List[str], torch.Tensor, None] = None,
@@ -265,7 +301,11 @@ def direct_logit_attribution(
             already called and an identity final normalization.
         input:
             Prompt to run — a string, list of strings, or token tensor. Optional
-            only when a precomputed ``cache`` is supplied.
+            only when a precomputed ``cache`` is supplied. A list of strings of
+            different lengths is right-padded by the tokenizer; ``pos`` is then
+            resolved per row from the tokenizer's attention mask, so each row
+            matches that prompt run alone (a negative ``pos`` counts from the row's
+            last real token). Token tensors are read as given.
         answer_tokens:
             The correct token(s) to attribute, as a string, id, or tensor. A
             string is converted with ``model.to_single_token``.
@@ -285,10 +325,13 @@ def direct_logit_attribution(
         pos:
             Sequence position(s) to attribute. Defaults to ``-1`` (the final
             token, the usual choice for next-token DLA). Pass ``None`` to keep
-            every position (the result then has a trailing position axis).
+            every position (the result then has a trailing position axis). For a
+            right-padded batch of strings only an int or ``None`` is accepted.
         cache:
             Optional precomputed ``ActivationCache`` to reuse instead of running
-            the model again.
+            the model again. ``pos`` is applied to its columns as given: the cache
+            carries no padding information, so rows padded differently are read at
+            the same column.
 
     Returns:
         A :class:`DirectLogitAttribution` with ``attribution`` (shape
@@ -303,7 +346,9 @@ def direct_logit_attribution(
             any module is in training mode (a supplied ``cache`` is not checked);
             also if ``unit="layer"`` and a sequential block has no ``hook_resid_mid``,
             or ``unit="component"`` and ``decompose_resid`` would omit a block's
-            sequence-mixer output (both checked before any forward).
+            sequence-mixer output (both checked before any forward); also if a
+            right-padded batch of strings is given a ``pos`` that is not an int or
+            ``None``, or an int outside a row's real tokens.
     """
     if unit not in _VALID_UNITS:
         raise ValueError(f"unit must be one of {_VALID_UNITS}, got {unit!r}")
@@ -323,6 +368,7 @@ def direct_logit_attribution(
     elif unit == "component":
         _require_every_writer_decomposed(model)
 
+    supplied_cache = cache
     if cache is None:
         if input is None:
             raise ValueError("provide either `input` to run the model, or a precomputed `cache`")
@@ -334,7 +380,12 @@ def direct_logit_attribution(
                 model, cache, logits, _final_norm(model), positions, operation="DLA"
             )
 
-    residual_stack, labels = _residual_stack_and_labels(cache, unit, pos)
+    # A supplied cache has no mask to read, so its `pos` stays a shared column.
+    row_positions = (
+        _right_padded_row_positions(model, input, pos) if supplied_cache is None else None
+    )
+    read_pos = None if row_positions is not None else pos
+    residual_stack, labels = _residual_stack_and_labels(cache, unit, read_pos)
 
     # logit_attrs applies the final LayerNorm scaling (with the same pos slice)
     # and dots each component against the (correct - incorrect) unembed direction.
@@ -342,8 +393,12 @@ def direct_logit_attribution(
         residual_stack,
         tokens=answer_tokens,
         incorrect_tokens=incorrect_tokens,
-        pos_slice=pos,
+        pos_slice=read_pos,
         has_batch_dim=cache.has_batch_dim,
     )
+    if row_positions is not None:
+        # [component, batch, pos] -> [component, batch], one real position per row.
+        batch_index = torch.arange(attribution.shape[1], device=attribution.device)
+        attribution = attribution[:, batch_index, row_positions.to(attribution.device)]
 
     return DirectLogitAttribution(attribution=attribution, labels=labels, unit=unit)

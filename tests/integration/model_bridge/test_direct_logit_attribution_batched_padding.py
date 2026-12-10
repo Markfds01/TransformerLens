@@ -1,0 +1,89 @@
+"""DLA on a batch of strings of different token lengths.
+
+GPT-2's tokenizer pads shorter rows on the right, so a shared ``pos=-1`` would read
+them at a pad token. Each row of a batched call must equal that prompt run alone.
+GPT-2 BOS and pad share an id, so the fix has to use the attention mask.
+"""
+
+import pytest
+import torch
+
+# Token lengths 12, 6, 9 and 4 on GPT-2: every row but the longest gets a different pad count.
+PROMPTS = [
+    "The Eiffel Tower is located in the city of",
+    "The capital of Italy is",
+    "Mount Everest is the highest mountain in the",
+    "Moscow is in",
+]
+ANSWERS = [" Paris", " Rome", " world", " Russia"]
+
+
+def _answer_ids(model):
+    return torch.tensor([model.to_single_token(a) for a in ANSWERS])
+
+
+def test_batch_has_a_different_pad_count_per_row(gpt2_bridge_compat):
+    _, mask = gpt2_bridge_compat._to_tokens_and_mask(PROMPTS)
+    pads = (mask == 0).sum(-1).tolist()
+    assert len(set(pads)) == len(PROMPTS) and min(pads) == 0
+
+
+@pytest.mark.parametrize("n_prompts", [2, 4])
+@pytest.mark.parametrize("unit", ["component", "head"])
+def test_batched_rows_match_single_prompt_runs(gpt2_bridge_compat, unit, n_prompts):
+    from transformer_lens.tools.analysis import direct_logit_attribution
+
+    model = gpt2_bridge_compat
+    prompts, answers = PROMPTS[:n_prompts], ANSWERS[:n_prompts]
+    batched = direct_logit_attribution(
+        model, prompts, answer_tokens=_answer_ids(model)[:n_prompts], unit=unit
+    ).attribution.sum(0)
+    for row, (prompt, answer) in enumerate(zip(prompts, answers)):
+        alone = direct_logit_attribution(model, prompt, answer_tokens=answer, unit=unit)
+        assert batched[row].item() == pytest.approx(alone.attribution.sum().item(), abs=1e-2)
+
+
+def test_negative_pos_counts_from_each_rows_last_real_token(gpt2_bridge_compat):
+    from transformer_lens.tools.analysis import direct_logit_attribution
+
+    model = gpt2_bridge_compat
+    batched = direct_logit_attribution(
+        model, PROMPTS, answer_tokens=_answer_ids(model), pos=-2
+    ).attribution.sum(0)
+    for row, (prompt, answer) in enumerate(zip(PROMPTS, ANSWERS)):
+        alone = direct_logit_attribution(model, prompt, answer_tokens=answer, pos=-2)
+        assert batched[row].item() == pytest.approx(alone.attribution.sum().item(), abs=1e-2)
+
+
+def test_left_padding_is_unchanged(gpt2_bridge_compat):
+    from transformer_lens.tools.analysis import direct_logit_attribution
+
+    model = gpt2_bridge_compat
+    tokenizer = model.tokenizer
+    original = tokenizer.padding_side
+    tokenizer.padding_side = "left"
+    try:
+        batched = direct_logit_attribution(
+            model, PROMPTS, answer_tokens=_answer_ids(model)
+        ).attribution.sum(0)
+    finally:
+        tokenizer.padding_side = original
+    for row, (prompt, answer) in enumerate(zip(PROMPTS, ANSWERS)):
+        alone = direct_logit_attribution(model, prompt, answer_tokens=answer)
+        assert batched[row].item() == pytest.approx(alone.attribution.sum().item(), abs=1e-2)
+
+
+def test_slice_pos_on_right_padded_batch_is_rejected(gpt2_bridge_compat):
+    from transformer_lens.tools.analysis import direct_logit_attribution
+
+    model = gpt2_bridge_compat
+    with pytest.raises(ValueError, match="right-padded"):
+        direct_logit_attribution(model, PROMPTS, answer_tokens=_answer_ids(model), pos=(-3, 5))
+
+
+def test_pos_beyond_a_rows_real_tokens_is_rejected(gpt2_bridge_compat):
+    from transformer_lens.tools.analysis import direct_logit_attribution
+
+    model = gpt2_bridge_compat
+    with pytest.raises(ValueError, match="outside the real tokens"):
+        direct_logit_attribution(model, PROMPTS, answer_tokens=_answer_ids(model), pos=9)
