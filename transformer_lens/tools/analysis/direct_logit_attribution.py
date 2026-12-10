@@ -39,7 +39,7 @@ Example::
 """
 
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Union
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import torch
 from jaxtyping import Float
@@ -224,8 +224,10 @@ def _validate_bridge_compatibility(model) -> bool:
     return True
 
 
-def _right_padded_row_positions(model: Any, input: Any, pos: SliceInput) -> Optional[torch.Tensor]:
-    """Per-row column to read for a right-padded string batch, else ``None``.
+def _right_padded_row_positions(
+    model: Any, input: Any, pos: SliceInput
+) -> Optional[Tuple[torch.Tensor, int]]:
+    """Per-row column to read for a right-padded string batch, and the padded length, else ``None``.
 
     The tokenizer pads shorter prompts on the right, so one shared ``pos`` would read
     them at a pad. Resolved from the tokenizer's attention mask (never the pad id: GPT-2's
@@ -256,33 +258,28 @@ def _right_padded_row_positions(model: Any, input: Any, pos: SliceInput) -> Opti
             f"pos={pos_int} is outside the real tokens of a row of this batch "
             f"(row lengths {lengths.tolist()})."
         )
-    return rows
+    return rows, mask.shape[1]
 
 
 _NON_POSITIONAL_SUFFIXES = ("hook_pattern", "hook_attn_scores")
 
 
-def _cache_at_row_positions(cache: ActivationCache, rows: torch.Tensor) -> ActivationCache:
+def _cache_at_row_positions(
+    cache: ActivationCache, rows: torch.Tensor, seq_len: int
+) -> ActivationCache:
     """A cache holding one position per row, so the stacks are built for that column only.
 
-    Every ``[batch, pos, ...]`` entry is gathered at ``rows`` and given a length-1 position
-    axis; entries of any other layout (attention patterns and scores, broadcast entries,
+    ``seq_len`` is the padded length from the tokenizer's mask, so no layout is inferred from
+    the cache. Every ``[batch, seq_len, ...]`` entry is gathered at ``rows`` and given a
+    length-1 position axis; entries of any other layout (attention patterns and scores, broadcast entries,
     OPT's flattened ``[batch * pos, d]`` ones) are dropped, as neither the decomposition
     nor the final-norm scale reads them.
     """
     batch = rows.shape[0]
-    seq = max(
-        (
-            t.shape[1]
-            for k, t in cache.cache_dict.items()
-            if t.dim() >= 2 and t.shape[0] == batch and not k.endswith(_NON_POSITIONAL_SUFFIXES)
-        ),
-        default=0,
-    )
     batch_index = torch.arange(batch)
     sliced: Dict[str, torch.Tensor] = {}
     for key, tensor in cache.cache_dict.items():
-        if tensor.dim() < 2 or tensor.shape[0] != batch or tensor.shape[1] != seq:
+        if tensor.dim() < 2 or tensor.shape[0] != batch or tensor.shape[1] != seq_len:
             continue
         if key.endswith(_NON_POSITIONAL_SUFFIXES):
             continue
@@ -414,13 +411,12 @@ def direct_logit_attribution(
             )
 
     # A supplied cache has no mask to read, so its `pos` stays a shared column.
-    row_positions = (
-        _right_padded_row_positions(model, input, pos) if supplied_cache is None else None
-    )
-    if row_positions is not None:
+    resolved = _right_padded_row_positions(model, input, pos) if supplied_cache is None else None
+    if resolved is not None:
+        row_positions, seq_len = resolved
         # One position per row is gathered before any stack is built, so a head-level
         # breakdown never materialises the full sequence.
-        cache = _cache_at_row_positions(cache, row_positions)
+        cache = _cache_at_row_positions(cache, row_positions, seq_len)
         read_pos: SliceInput = -1
     else:
         read_pos = pos

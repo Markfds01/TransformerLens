@@ -206,9 +206,10 @@ def test_right_padded_rows_resolve_pos_from_the_attention_mask():
 
     mask = torch.tensor([[1, 1, 1, 1, 1], [1, 1, 1, 0, 0]])
     bridge = _bridge_with_mask(mask)
-    assert _right_padded_row_positions(bridge, ["a", "b"], -1).tolist() == [4, 2]
-    assert _right_padded_row_positions(bridge, ["a", "b"], -2).tolist() == [3, 1]
-    assert _right_padded_row_positions(bridge, ["a", "b"], 1).tolist() == [1, 1]
+    for pos, expected in ((-1, [4, 2]), (-2, [3, 1]), (1, [1, 1])):
+        rows, seq_len = _right_padded_row_positions(bridge, ["a", "b"], pos)
+        assert rows.tolist() == expected
+        assert seq_len == 5
     assert _right_padded_row_positions(bridge, ["a", "b"], None) is None
 
 
@@ -219,6 +220,29 @@ def test_left_padded_and_unpadded_batches_keep_the_shared_column():
 
     for mask in (torch.tensor([[1, 1, 1], [0, 1, 1]]), torch.ones(2, 3, dtype=torch.long)):
         assert _right_padded_row_positions(_bridge_with_mask(mask), ["a", "b"], -1) is None
+
+
+def test_row_gather_uses_the_given_length_not_the_widest_cache_entry():
+    """A batch-leading entry wider than the sequence must not be taken for the position axis."""
+    from transformer_lens.ActivationCache import ActivationCache
+    from transformer_lens.tools.analysis.direct_logit_attribution import (
+        _cache_at_row_positions,
+    )
+
+    resid = torch.arange(2 * 3 * 4, dtype=torch.float32).reshape(2, 3, 4)
+    cache = ActivationCache(
+        {
+            "blocks.0.hook_resid_pre": resid,
+            "pooled.hook_out": torch.zeros(2, 7),
+            "blocks.0.attn.hook_pattern": torch.zeros(2, 3, 3, 3),
+        },
+        _mock_bridge(),
+    )
+    out = _cache_at_row_positions(cache, torch.tensor([2, 0]), seq_len=3)
+    assert list(out.cache_dict) == ["blocks.0.hook_resid_pre"]
+    assert torch.equal(
+        out["blocks.0.hook_resid_pre"], torch.stack([resid[0, 2], resid[1, 0]])[:, None]
+    )
 
 
 def test_right_padded_batch_rejects_non_int_pos():
